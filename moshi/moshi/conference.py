@@ -471,6 +471,7 @@ class ConferenceServer:
         moshi_weight: str,
         tokenizer_path: str,
         voice_prompt_dir: str,
+        personas: int = 1,
         allowed_origins: Optional[List[str]] = None,
     ):
         self.device_a = device_a
@@ -488,16 +489,23 @@ class ConferenceServer:
         self.session_active = False
         self.max_prompt_len = MAX_PROMPT_LEN
         self.allowed_voice_files = self._load_voice_files()
+        self.personas = personas
+        self.persona_a: Optional[PersonaHandle] = None
+        self.persona_b: Optional[PersonaHandle] = None
         
         # Spawn worker processes
         logger.info("Spawning worker processes...")
+        if personas not in (1, 2):
+            raise ValueError(f"Invalid personas={personas}; expected 1 or 2")
         self.persona_a = self._spawn_worker("PersonaA", device_a)
-        self.persona_b = self._spawn_worker("PersonaB", device_b)
+        if personas == 2:
+            self.persona_b = self._spawn_worker("PersonaB", device_b)
         
         # Wait for both workers to be ready
         logger.info("Waiting for workers to initialize...")
         self._wait_for_ready(self.persona_a)
-        self._wait_for_ready(self.persona_b)
+        if self.persona_b is not None:
+            self._wait_for_ready(self.persona_b)
         logger.info("Conference server ready!")
 
     def _load_voice_files(self) -> set:
@@ -577,6 +585,8 @@ class ConferenceServer:
     def shutdown(self):
         """Shutdown all worker processes"""
         for handle in [self.persona_a, self.persona_b]:
+            if handle is None:
+                continue
             try:
                 handle.ctrl_queue.put(("shutdown",))
                 handle.process.join(timeout=5.0)
@@ -605,8 +615,8 @@ class ConferenceServer:
         disabled_a = request.query.get("disabled_a", "0") in ("1", "true", "True")
         disabled_b = request.query.get("disabled_b", "0") in ("1", "true", "True")
         micless_mode = request.query.get("mic_disabled", "0") in ("1", "true", "True")
-        persona_a_enabled = not disabled_a
-        persona_b_enabled = not disabled_b
+        persona_a_enabled = (not disabled_a) and (self.persona_a is not None)
+        persona_b_enabled = (not disabled_b) and (self.persona_b is not None)
 
         voice_a = None
         voice_b = None
@@ -672,7 +682,7 @@ class ConferenceServer:
                     elif kind == 10:  # Config update
                         try:
                             config = json.loads(data[1:].decode('utf-8'))
-                            if 'voice_a' in config and persona_a_enabled and not config.get('disabled_a'):
+                            if 'voice_a' in config and persona_a_enabled and not config.get('disabled_a') and self.persona_a is not None:
                                 try:
                                     sanitized_voice = self._validate_voice(config['voice_a'])
                                 except ValueError as exc:
@@ -680,7 +690,7 @@ class ConferenceServer:
                                 else:
                                     prompt = self._sanitize_prompt(config.get('prompt_a', ''))
                                     self.persona_a.ctrl_queue.put(("config", sanitized_voice, prompt))
-                            if 'voice_b' in config and persona_b_enabled and not config.get('disabled_b'):
+                            if 'voice_b' in config and persona_b_enabled and not config.get('disabled_b') and self.persona_b is not None:
                                 try:
                                     sanitized_voice = self._validate_voice(config['voice_b'])
                                 except ValueError as exc:
@@ -697,10 +707,10 @@ class ConferenceServer:
                             prompt_text = self._sanitize_prompt(payload.get('prompt', ''))
                             if not prompt_text:
                                 continue
-                            if persona_label == 'A' and persona_a_enabled:
+                            if persona_label == 'A' and persona_a_enabled and self.persona_a is not None:
                                 self.persona_a.ctrl_queue.put(("inject_prompt", prompt_text))
                                 clog.log("info", "Queued prompt injection for PersonaA")
-                            elif persona_label == 'B' and persona_b_enabled:
+                            elif persona_label == 'B' and persona_b_enabled and self.persona_b is not None:
                                 self.persona_b.ctrl_queue.put(("inject_prompt", prompt_text))
                                 clog.log("info", "Queued prompt injection for PersonaB")
                         except Exception as e:
@@ -988,20 +998,20 @@ class ConferenceServer:
                 
                 # Configure and reset workers
                 clog.log("info", "Configuring personas...")
-                if persona_a_enabled:
+                if persona_a_enabled and self.persona_a is not None:
                     self.persona_a.ctrl_queue.put(("config", voice_a, prompt_a))
                     self.persona_a.ctrl_queue.put(("reset",))
-                if persona_b_enabled:
+                if persona_b_enabled and self.persona_b is not None:
                     self.persona_b.ctrl_queue.put(("config", voice_b, prompt_b))
                     self.persona_b.ctrl_queue.put(("reset",))
                 
                 # Process system prompts in workers
                 clog.log("info", "Processing system prompts...")
                 expected_prompts = 0
-                if persona_a_enabled:
+                if persona_a_enabled and self.persona_a is not None:
                     self.persona_a.ctrl_queue.put(("system_prompts",))
                     expected_prompts += 1
-                if persona_b_enabled:
+                if persona_b_enabled and self.persona_b is not None:
                     self.persona_b.ctrl_queue.put(("system_prompts",))
                     expected_prompts += 1
                 
@@ -1091,6 +1101,7 @@ def main():
     parser.add_argument("--port", default=8999, type=int)
     parser.add_argument("--device-a", type=str, default="cuda:0", help="Device for PersonaA (default: cuda:0)")
     parser.add_argument("--device-b", type=str, default="cuda:1", help="Device for PersonaB (default: cuda:1)")
+    parser.add_argument("--personas", type=int, default=1, choices=[1, 2], help="Number of personas to load (default: 1)")
     parser.add_argument("--hf-repo", type=str, default=loaders.DEFAULT_REPO)
     parser.add_argument("--moshi-weight", type=str)
     parser.add_argument("--mimi-weight", type=str)
@@ -1121,6 +1132,7 @@ def main():
         moshi_weight=args.moshi_weight,
         tokenizer_path=args.tokenizer,
         voice_prompt_dir=args.voice_prompt_dir,
+        personas=args.personas,
         allowed_origins=args.allowed_origin,
     )
     
